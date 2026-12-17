@@ -75,6 +75,8 @@ if [ ! -f "dist/server.js" ]; then
 fi
 
 # 6. Supervised Node.js Backend Loop (auto-recovers on unexpected crashes)
+# Limit glibc per-thread malloc arenas to keep sharp/libvips native RSS low on Raspberry Pi
+export MALLOC_ARENA_MAX=2
 SERVER_SUPERVISOR_PID=""
 run_server_supervisor() {
     while [ ! -f "$EXIT_SENTINEL" ]; do

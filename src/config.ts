@@ -8,6 +8,11 @@ function parsePositiveInt(val: string | undefined, fallback: number): number {
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function parseNonNegativeInt(val: string | undefined, fallback: number): number {
+    const parsed = parseInt(val || '', 10);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
 export const CACHE_DIR = path.resolve(process.env.CACHE_DIR || './cache');
 
 export const config = {
@@ -40,16 +45,21 @@ export const config = {
     screenHeight: parsePositiveInt(process.env.FRAME_SCREEN_HEIGHT, 800),
     slideshowIntervalSeconds: parsePositiveInt(process.env.SLIDESHOW_INTERVAL_SECONDS, 20),
     maxVideoDurationSeconds: parsePositiveInt(process.env.MAX_VIDEO_DURATION_SECONDS, 20),
+    montageEveryNSlides: parseNonNegativeInt(process.env.MONTAGE_EVERY_N_SLIDES, 10),
+    montageIntervalSeconds: parsePositiveInt(process.env.MONTAGE_INTERVAL_SECONDS, 28),
 
     // Caches & DB
     cacheDir: CACHE_DIR,
     dbPath: path.resolve(process.env.DB_PATH || path.join(CACHE_DIR, 'memories.db')),
     videoCacheDir: path.resolve(process.env.VIDEO_CACHE_DIR || path.join(CACHE_DIR, 'transcoded')),
     imageCacheDir: path.resolve(process.env.IMAGE_CACHE_DIR || path.join(CACHE_DIR, 'images')),
+    montageCacheDir: path.resolve(process.env.MONTAGE_CACHE_DIR || path.join(CACHE_DIR, 'montages')),
     videoCacheMaxFiles: parsePositiveInt(process.env.VIDEO_CACHE_MAX_FILES, 1500),
     videoCacheMaxSizeBytes: parsePositiveInt(process.env.VIDEO_CACHE_MAX_SIZE_GB, 10) * 1024 * 1024 * 1024,
     imageCacheMaxFiles: parsePositiveInt(process.env.IMAGE_CACHE_MAX_FILES, 500),
     imageCacheMaxSizeBytes: parsePositiveInt(process.env.IMAGE_CACHE_MAX_SIZE_MB, 256) * 1024 * 1024,
+    montageCacheMaxFiles: parsePositiveInt(process.env.MONTAGE_CACHE_MAX_FILES, 60),
+    montageCacheMaxSizeBytes: parsePositiveInt(process.env.MONTAGE_CACHE_MAX_SIZE_MB, 32) * 1024 * 1024,
 
     // Pre-warm queue
     prewarmQueueSize: parsePositiveInt(process.env.PREWARM_QUEUE_SIZE, 3),

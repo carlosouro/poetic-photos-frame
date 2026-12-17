@@ -20,7 +20,16 @@ import {
     pruneUnseenPhotos,
     selectSmartPhoto
 } from '../dist/db.js';
-import { assertInsideNas, PathSecurityError } from '../dist/nas.js';
+import {
+    assertInsideNas,
+    checkNasConnection,
+    isNasOffline,
+    PathSecurityError,
+    resetNasBreaker,
+    safeStatDetailed
+} from '../dist/nas.js';
+import { config } from '../dist/config.js';
+import { rememberDisplayedQuote, wasQuoteRecentlyShownOnOtherPhoto } from '../dist/ai.js';
 import { quarantineDuplicate, determineSurvivor } from '../dist/dedup.js';
 import { renderDisplayImageBuffer } from '../dist/media.js';
 import { WeatherService } from '../dist/weather.js';
@@ -289,4 +298,56 @@ test('WeatherService returns null instead of fabricating 0° Sunny when forecast
     assert.equal(computed.slotB.dayLabel, 'today');
     assert.equal(computed.slotB.temp, 20);
     assert.equal(computed.slotB.symbol, 'partly-cloudy');
+});
+
+test('checkNasConnection rejects empty NAS mountpoint and restores when populated', async () => {
+    const tmpDir = makeTmpDir('nas-check');
+    const prevNasRoot = config.nasRootPath;
+
+    try {
+        config.nasRootPath = tmpDir;
+        resetNasBreaker();
+
+        const emptyOnline = await checkNasConnection();
+        assert.equal(emptyOnline, false, 'Empty directory should trip NAS circuit breaker');
+        assert.equal(isNasOffline(), true);
+
+        fs.writeFileSync(path.join(tmpDir, 'photo.jpg'), 'data');
+        resetNasBreaker();
+
+        const populatedOnline = await checkNasConnection();
+        assert.equal(populatedOnline, true, 'Non-empty directory should mark NAS online');
+        assert.equal(isNasOffline(), false);
+    } finally {
+        config.nasRootPath = prevNasRoot;
+        resetNasBreaker();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('safeStatDetailed distinguishes ok from missing ENOENT files', async () => {
+    const tmpDir = makeTmpDir('safe-stat');
+    const existingFile = path.join(tmpDir, 'sample.jpg');
+    fs.writeFileSync(existingFile, 'hello');
+
+    try {
+        const okRes = await safeStatDetailed(existingFile);
+        assert.equal(okRes.status, 'ok');
+        assert.equal(okRes.stat.size, 5);
+
+        const missingRes = await safeStatDetailed(path.join(tmpDir, 'does-not-exist.jpg'));
+        assert.equal(missingRes.status, 'missing');
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('rememberDisplayedQuote does not flag the same photo for quote refresh', () => {
+    const quote = 'A unique quote for testing rotation behavior.';
+    const pathA = '/nas/2026/a.jpg';
+    const pathB = '/nas/2026/b.jpg';
+
+    rememberDisplayedQuote(quote, pathA);
+    assert.equal(wasQuoteRecentlyShownOnOtherPhoto(quote, pathA), false);
+    assert.equal(wasQuoteRecentlyShownOnOtherPhoto(quote, pathB), true);
 });

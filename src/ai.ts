@@ -15,19 +15,34 @@ const FALLBACK_QUOTE: QuoteEntry = {
     author: 'Fernando Pessoa'
 };
 
-const recentDisplayedQuotes: string[] = [];
+interface RecentDisplayedQuote {
+    content: string;
+    photoPath?: string;
+}
 
-export function rememberDisplayedQuote(content: string): void {
+const recentDisplayedQuotes: RecentDisplayedQuote[] = [];
+
+export function rememberDisplayedQuote(content: string, photoPath?: string): void {
     const trimmed = content?.trim();
     if (!trimmed) return;
-    const existingIdx = recentDisplayedQuotes.indexOf(trimmed);
+    const existingIdx = recentDisplayedQuotes.findIndex(
+        item => item.content === trimmed && item.photoPath === photoPath
+    );
     if (existingIdx !== -1) {
         recentDisplayedQuotes.splice(existingIdx, 1);
     }
-    recentDisplayedQuotes.push(trimmed);
+    recentDisplayedQuotes.push({ content: trimmed, photoPath });
     if (recentDisplayedQuotes.length > RECENT_QUOTES_LIMIT) {
         recentDisplayedQuotes.shift();
     }
+}
+
+export function wasQuoteRecentlyShownOnOtherPhoto(content: string, photoPath: string): boolean {
+    const trimmed = content?.trim();
+    if (!trimmed) return false;
+    return recentDisplayedQuotes.some(
+        item => item.content === trimmed && item.photoPath !== photoPath
+    );
 }
 
 async function generateWithRetry(
@@ -137,7 +152,7 @@ export async function resolveQuoteForPhoto(photo: PhotoRecord): Promise<QuoteEnt
     let textToExclude = '';
 
     if (cachedEntry) {
-        const recentlyShown = recentDisplayedQuotes.includes(cachedEntry.content.trim());
+        const recentlyShown = wasQuoteRecentlyShownOnOtherPhoto(cachedEntry.content, photo.path);
         const duplicateCount = getDuplicateQuoteCount(cachedEntry.content, photo.path);
         if (recentlyShown || duplicateCount >= OVERUSED_QUOTE_THRESHOLD) {
             needsRefresh = true;
@@ -156,7 +171,7 @@ export async function resolveQuoteForPhoto(photo: PhotoRecord): Promise<QuoteEnt
 
     const excludedQuotes = new Set<string>();
     if (needsRefresh && textToExclude) excludedQuotes.add(textToExclude);
-    for (const q of recentDisplayedQuotes.slice(-5)) excludedQuotes.add(q);
+    for (const q of recentDisplayedQuotes.slice(-5)) excludedQuotes.add(q.content);
 
     const exclusionInstruction =
         excludedQuotes.size > 0

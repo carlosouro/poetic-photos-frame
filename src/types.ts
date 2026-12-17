@@ -31,9 +31,22 @@ export interface DbStats {
     favoritesCount: number;
 }
 
+export type MontageTheme = 'same_day' | 'on_this_day' | 'album' | 'favorites';
+
+export interface MontageHeroVideo {
+    mediaUrl: string;
+    rect: {
+        leftPct: number;
+        topPct: number;
+        widthPct: number;
+        heightPct: number;
+    };
+    borderRadiusPx: number;
+}
+
 export interface MemoryPayload {
     text: string;
-    type: 'quote' | 'video';
+    type: 'quote' | 'video' | 'montage';
     author: string | null;
     date: string;
     imagePathEncoded: string;
@@ -42,6 +55,12 @@ export interface MemoryPayload {
     isFavorite: boolean;
     rotation: RotationDegrees;
     isSystemAlert?: boolean;
+    isMontage?: boolean;
+    montageTheme?: MontageTheme;
+    montageTitle?: string;
+    montageSubtitle?: string;
+    montageHeroVideo?: MontageHeroVideo;
+    displayDurationMs?: number;
 }
 
 export interface SystemStatus extends DbStats {

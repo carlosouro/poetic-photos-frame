@@ -28,6 +28,9 @@ let randomPhotoGeStmt: Database.Statement;
 let randomPhotoLtStmt: Database.Statement;
 let favoritePhotosSampleStmt: Database.Statement;
 let cachedQuoteSampleStmt: Database.Statement;
+let photosInDateRangeStmt: Database.Statement;
+let photosInDirRangeStmt: Database.Statement;
+let favoritePhotosLimitStmt: Database.Statement;
 
 let getQuoteStmt: Database.Statement;
 let insertQuoteStmt: Database.Statement;
@@ -195,6 +198,18 @@ function prepareStatements(database: Database.Database): void {
 
     favoritePhotosSampleStmt = database.prepare(`
         SELECT ${PHOTO_COLS} FROM photos WHERE is_favorite = 1 ORDER BY RANDOM() LIMIT 12
+    `);
+
+    favoritePhotosLimitStmt = database.prepare(`
+        SELECT ${PHOTO_COLS} FROM photos WHERE is_favorite = 1 ORDER BY RANDOM() LIMIT ?
+    `);
+
+    photosInDateRangeStmt = database.prepare(`
+        SELECT ${PHOTO_COLS} FROM photos WHERE created >= ? AND created <= ? ORDER BY RANDOM() LIMIT ?
+    `);
+
+    photosInDirRangeStmt = database.prepare(`
+        SELECT ${PHOTO_COLS} FROM photos WHERE path >= ? AND path < ? ORDER BY RANDOM() LIMIT ?
     `);
 
     cachedQuoteSampleStmt = database.prepare(`
@@ -538,4 +553,83 @@ export function selectSmartPhoto(excludePaths: string | string[] = [], reference
     }
 
     return getRandomPhoto(Array.from(excluded));
+}
+
+/**
+ * Queries photos/videos created within [startIso, endIso] using idx_photos_created.
+ */
+export function getPhotosInDateRange(startIso: string, endIso: string, limit = 40): PhotoRecord[] {
+    if (getPhotoCount() === 0) return [];
+    const rows = photosInDateRangeStmt.all(startIso, endIso, limit);
+    return rows.map(rowToPhoto).filter((p): p is PhotoRecord => Boolean(p));
+}
+
+/**
+ * Queries photos/videos around the same month/day (±windowDays) from prior years using idx_photos_anniversary.
+ */
+export function getAnniversaryPhotos(referenceDate: Date = new Date(), windowDays = 10, limit = 80): PhotoRecord[] {
+    if (getPhotoCount() === 0) return [];
+    const database = getDb();
+
+    const daysByMonth: Record<number, number[]> = {};
+    for (let offset = -windowDays; offset <= windowDays; offset++) {
+        const d = new Date(referenceDate.getTime() + offset * 86400000);
+        const m = d.getUTCMonth() + 1;
+        const day = d.getUTCDate();
+        if (!daysByMonth[m]) daysByMonth[m] = [];
+        daysByMonth[m].push(day);
+    }
+
+    const dateConditions: string[] = [];
+    const params: any[] = [];
+    for (const [mStr, days] of Object.entries(daysByMonth)) {
+        const m = parseInt(mStr, 10);
+        dateConditions.push(`(month = ? AND day BETWEEN ? AND ?)`);
+        params.push(m, Math.min(...days), Math.max(...days));
+    }
+
+    const anniversaryCutoffIso = new Date(referenceDate.getTime() - 300 * 86400000).toISOString();
+    const sql = `
+        SELECT id, path, created, media_type AS mediaType, hash,
+               is_favorite AS isFavorite, original_path AS originalPath, rotation
+        FROM photos
+        WHERE (${dateConditions.join(' OR ')}) AND created < ?
+        ORDER BY RANDOM()
+        LIMIT ?
+    `;
+    const rows = database.prepare(sql).all(...params, anniversaryCutoffIso, limit);
+    return rows.map(rowToPhoto).filter((p): p is PhotoRecord => Boolean(p));
+}
+
+/**
+ * O(log N) prefix range query on UNIQUE(path) for direct children of a directory.
+ */
+export function getPhotosInDirectory(dirPath: string, limit = 60): PhotoRecord[] {
+    if (getPhotoCount() === 0 || !dirPath) return [];
+    const normalizedDir = dirPath.endsWith(path.sep) ? dirPath.slice(0, -1) : dirPath;
+    if (!normalizedDir) return [];
+
+    const lower = `${normalizedDir}${path.sep}`;
+    const nextSepChar = String.fromCharCode(path.sep.charCodeAt(0) + 1);
+    const upper = `${normalizedDir}${nextSepChar}`;
+
+    const rows = photosInDirRangeStmt.all(lower, upper, limit * 2);
+    const direct: PhotoRecord[] = [];
+    for (const row of rows) {
+        const record = rowToPhoto(row);
+        if (record && path.dirname(record.path) === normalizedDir) {
+            direct.push(record);
+            if (direct.length >= limit) break;
+        }
+    }
+    return direct;
+}
+
+/**
+ * Returns a random sample of favorited memories using idx_photos_favorite.
+ */
+export function getFavoritePhotosSample(limit = 30): PhotoRecord[] {
+    if (getPhotoCount() === 0) return [];
+    const rows = favoritePhotosLimitStmt.all(limit);
+    return rows.map(rowToPhoto).filter((p): p is PhotoRecord => Boolean(p));
 }

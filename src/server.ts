@@ -143,6 +143,8 @@ const dailyScheduler = setInterval(() => {
 app.get('/api/config', (_req, res) => {
     res.json({
         slideshowIntervalMs: config.slideshowIntervalSeconds * 1000,
+        montageIntervalMs: config.montageIntervalSeconds * 1000,
+        montageEveryNSlides: config.montageEveryNSlides,
         maxVideoDurationSeconds: config.maxVideoDurationSeconds,
         screenWidth: config.screenWidth,
         screenHeight: config.screenHeight
@@ -240,6 +242,34 @@ const handleMediaServing = async (req: express.Request, res: express.Response) =
 
 app.get('/api/image', handleMediaServing);
 app.get('/api/media', handleMediaServing);
+
+app.get('/api/montage/:id', async (req, res) => {
+    const id = req.params.id;
+    if (!/^[a-f0-9]{16,32}$/.test(id)) {
+        return res.status(400).send('Invalid montage id');
+    }
+
+    const filePath = path.join(config.montageCacheDir, `${id}.webp`);
+    const stat = await safeStat(filePath, 1500);
+    if (!stat || stat.size <= 0) {
+        return res.status(404).send('Montage not found');
+    }
+
+    const now = new Date();
+    fsPromises.utimes(filePath, now, now).catch(() => {});
+
+    return res.sendFile(path.resolve(filePath), {
+        acceptRanges: true,
+        headers: {
+            'Content-Type': 'image/webp',
+            'Cache-Control': 'private, max-age=3600'
+        }
+    }, (err: any) => {
+        if (err && !res.headersSent) {
+            res.status(err.status || 500).end();
+        }
+    });
+});
 
 // --- CURATION & MANAGEMENT ENDPOINTS ---
 

@@ -11,7 +11,8 @@ import {
 import { computeFileSha256, determineSurvivor, quarantineDuplicate } from './dedup';
 import { rememberDisplayedQuote, resolveQuoteForPhoto } from './ai';
 import { ensureDisplayImage, ensureOptimizedVideo } from './media';
-import { checkNasConnection, isNasOffline, safeStat } from './nas';
+import { buildCuratedMontagePayload } from './montage';
+import { checkNasConnection, isNasOffline, safeStatDetailed, tripNasBreaker } from './nas';
 import { MemoryPayload, PhotoRecord, RotationDegrees } from './types';
 
 interface QueuedEntry {
@@ -49,6 +50,7 @@ export class MemoryQueue {
     private readonly recentLimit = 25;
     private invalidatedInFlight = new Set<string>();
     private activeInFlightPath: string | null = null;
+    private enqueuedSinceMontage = 0;
 
     private workerRunning = false;
     private stopped = false;
@@ -81,7 +83,7 @@ export class MemoryQueue {
     }
 
     public invalidatePath(filePath: string): void {
-        this.ready = this.ready.filter(entry => entry.filePath !== filePath);
+        this.ready = this.ready.filter(entry => entry.filePath !== filePath && !entry.payload.isMontage);
         if (this.activeInFlightPath === filePath) {
             this.invalidatedInFlight.add(filePath);
         }
@@ -176,6 +178,7 @@ export class MemoryQueue {
 
     private async selectValidCandidate(): Promise<PhotoRecord | null> {
         const excluded = this.getExcludedPaths();
+        let consecutiveIoErrors = 0;
 
         for (let attempt = 0; attempt < 12; attempt++) {
             const candidate =
@@ -185,11 +188,29 @@ export class MemoryQueue {
 
             if (!candidate) return null;
 
-            const stat = await safeStat(candidate.path);
-            if (!stat || stat.size <= 0) {
-                if (!isNasOffline()) {
+            const statResult = await safeStatDetailed(candidate.path);
+            if (statResult.status === 'error') {
+                consecutiveIoErrors++;
+                if (consecutiveIoErrors >= 2) {
+                    tripNasBreaker(statResult.message);
+                    return null;
+                }
+                excluded.push(candidate.path);
+                continue;
+            }
+
+            consecutiveIoErrors = 0;
+
+            if (statResult.status === 'missing') {
+                if (!isNasOffline() && (!config.nasRootPath || (await checkNasConnection()))) {
                     removePhoto(candidate.path);
                 }
+                excluded.push(candidate.path);
+                continue;
+            }
+
+            const stat = statResult.stat;
+            if (stat.size <= 0) {
                 excluded.push(candidate.path);
                 continue;
             }
@@ -244,6 +265,24 @@ export class MemoryQueue {
     }
 
     private async prepareOne(): Promise<QueuedEntry | null> {
+        if (
+            config.montageEveryNSlides > 0 &&
+            this.enqueuedSinceMontage >= config.montageEveryNSlides - 1
+        ) {
+            try {
+                const montagePayload = await buildCuratedMontagePayload();
+                if (montagePayload) {
+                    this.enqueuedSinceMontage = 0;
+                    return {
+                        filePath: decodeURIComponent(montagePayload.imagePathEncoded),
+                        payload: montagePayload
+                    };
+                }
+            } catch (err: any) {
+                console.warn('⚠️ Montage pre-warm failed, falling back to normal slide:', err?.message || err);
+            }
+        }
+
         const candidate = await this.selectValidCandidate();
         if (!candidate) return null;
 
@@ -257,6 +296,7 @@ export class MemoryQueue {
             if (isVideo) {
                 // Pre-transcode in serial queue so playback starts immediately when popped
                 await ensureOptimizedVideo(candidate.path);
+                this.enqueuedSinceMontage++;
                 return {
                     filePath: candidate.path,
                     payload: {
@@ -279,6 +319,7 @@ export class MemoryQueue {
                 resolveQuoteForPhoto(candidate)
             ]);
 
+            this.enqueuedSinceMontage++;
             return {
                 filePath: candidate.path,
                 payload: {
@@ -350,7 +391,7 @@ export class MemoryQueue {
 
         this.rememberPath(entry.filePath);
         if (!entry.payload.isVideo && entry.payload.text) {
-            rememberDisplayedQuote(entry.payload.text);
+            rememberDisplayedQuote(entry.payload.text, entry.filePath);
         }
         return entry.payload;
     }

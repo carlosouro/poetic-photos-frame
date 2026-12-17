@@ -18,13 +18,14 @@ const execFileAsync = promisify(execFile);
 export function ensureMediaCacheDirs(): void {
     fs.mkdirSync(config.videoCacheDir, { recursive: true });
     fs.mkdirSync(config.imageCacheDir, { recursive: true });
+    fs.mkdirSync(config.montageCacheDir, { recursive: true });
 }
 
 /**
  * Removes orphaned temporary files left over from interrupted transcodes/renders on crash.
  */
 export async function cleanupOrphanedTempFiles(): Promise<void> {
-    const dirs = [config.videoCacheDir, config.imageCacheDir];
+    const dirs = [config.videoCacheDir, config.imageCacheDir, config.montageCacheDir];
     for (const dir of dirs) {
         try {
             const entries = await fsPromises.readdir(dir);
@@ -52,7 +53,7 @@ export function getMimeType(filePath: string): string {
     return map[ext] || 'application/octet-stream';
 }
 
-async function cleanupLruDir(dir: string, suffix: string, maxFiles: number, maxSizeBytes: number, label: string): Promise<void> {
+export async function cleanupLruDir(dir: string, suffix: string, maxFiles: number, maxSizeBytes: number, label: string): Promise<void> {
     try {
         const files = await fsPromises.readdir(dir);
         const candidates = files.filter(f => f.endsWith(suffix) && !f.includes('.tmp.'));
@@ -263,7 +264,83 @@ export async function prepareImageForAI(
 // ============================================================================
 
 const activeTranscodes = new Map<string, Promise<string>>();
+const failedTranscodeCooldown = new Map<string, number>();
+const FAILED_TRANSCODE_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 let transcodeSerialChain: Promise<void> = Promise.resolve();
+
+export interface VideoProbeInfo {
+    duration: number;
+    codec: string;
+    width: number;
+    height: number;
+    displayWidth: number;
+    displayHeight: number;
+    srcFps: number;
+    missingFfprobe?: boolean;
+}
+
+export async function probeVideoMetadata(filePath: string): Promise<VideoProbeInfo> {
+    const result: VideoProbeInfo = {
+        duration: 0,
+        codec: '',
+        width: 0,
+        height: 0,
+        displayWidth: 0,
+        displayHeight: 0,
+        srcFps: 30
+    };
+
+    try {
+        const { stdout } = await execFileAsync(
+            'ffprobe',
+            [
+                '-v', 'error',
+                '-select_streams', 'v:0',
+                '-show_entries', 'stream=codec_name,width,height,r_frame_rate,side_data_list:stream_tags=rotate',
+                '-show_entries', 'format=duration',
+                '-of', 'json',
+                filePath
+            ],
+            { timeout: 15000 }
+        );
+        const info = JSON.parse(stdout);
+        result.duration = parseFloat(info?.format?.duration || '0') || 0;
+        const stream = info?.streams?.[0];
+        result.codec = stream?.codec_name || '';
+        result.width = parseInt(stream?.width || '0', 10) || 0;
+        result.height = parseInt(stream?.height || '0', 10) || 0;
+
+        let rotDeg = parseInt(stream?.tags?.rotate || '0', 10) || 0;
+        if (!rotDeg && Array.isArray(stream?.side_data_list)) {
+            for (const sd of stream.side_data_list) {
+                if (typeof sd?.rotation === 'number' && sd.rotation !== 0) {
+                    rotDeg = sd.rotation;
+                    break;
+                }
+            }
+        }
+        const swapped = Math.abs(rotDeg) % 180 === 90;
+        result.displayWidth = swapped ? result.height : result.width;
+        result.displayHeight = swapped ? result.width : result.height;
+
+        if (stream?.r_frame_rate) {
+            const parts = String(stream.r_frame_rate).split('/');
+            if (parts.length === 2 && parseFloat(parts[1]) > 0) {
+                result.srcFps = parseFloat(parts[0]) / parseFloat(parts[1]);
+            } else if (parts.length === 1) {
+                result.srcFps = parseFloat(parts[0]);
+            }
+        }
+    } catch (probeErr: any) {
+        if (probeErr?.code === 'ENOENT') {
+            result.missingFfprobe = true;
+            return result;
+        }
+        console.warn(`⚠️ ffprobe failed for ${path.basename(filePath)}:`, probeErr?.message || probeErr);
+    }
+
+    return result;
+}
 
 /**
  * Preserves exact v2 cache key format so existing Pi cache/transcoded/*.mp4 clips are reused with zero re-transcoding.
@@ -303,6 +380,11 @@ export async function ensureOptimizedVideo(filePath: string): Promise<{ filePath
         return { filePath: cachedPath, contentType: 'video/mp4' };
     }
 
+    const failedAt = failedTranscodeCooldown.get(cacheKey);
+    if (failedAt && Date.now() - failedAt < FAILED_TRANSCODE_COOLDOWN_MS) {
+        return { filePath, contentType: getMimeType(filePath) };
+    }
+
     if (activeTranscodes.has(cacheKey)) {
         const resolved = await activeTranscodes.get(cacheKey)!;
         return { filePath: resolved, contentType: getMimeType(resolved) };
@@ -317,46 +399,13 @@ export async function ensureOptimizedVideo(filePath: string): Promise<{ filePath
                 return cachedPath;
             }
 
-            let duration = 0;
-            let codec = '';
-            let width = 0;
-            let height = 0;
-            let srcFps = 30;
-
-            try {
-                const { stdout } = await execFileAsync(
-                    'ffprobe',
-                    [
-                        '-v', 'error',
-                        '-select_streams', 'v:0',
-                        '-show_entries', 'stream=codec_name,width,height,r_frame_rate',
-                        '-show_entries', 'format=duration',
-                        '-of', 'json',
-                        filePath
-                    ],
-                    { timeout: 15000 }
-                );
-                const info = JSON.parse(stdout);
-                duration = parseFloat(info?.format?.duration || '0');
-                const stream = info?.streams?.[0];
-                codec = stream?.codec_name || '';
-                width = parseInt(stream?.width || '0', 10);
-                height = parseInt(stream?.height || '0', 10);
-                if (stream?.r_frame_rate) {
-                    const parts = String(stream.r_frame_rate).split('/');
-                    if (parts.length === 2 && parseFloat(parts[1]) > 0) {
-                        srcFps = parseFloat(parts[0]) / parseFloat(parts[1]);
-                    } else if (parts.length === 1) {
-                        srcFps = parseFloat(parts[0]);
-                    }
-                }
-            } catch (probeErr: any) {
-                if (probeErr?.code === 'ENOENT') {
-                    // ffprobe not installed (e.g. local dev macOS without ffmpeg) -> serve raw cleanly
-                    return filePath;
-                }
-                console.warn(`⚠️ ffprobe failed for ${path.basename(filePath)}:`, probeErr?.message || probeErr);
+            const probe = await probeVideoMetadata(filePath);
+            if (probe.missingFfprobe) {
+                // ffprobe not installed (e.g. local dev macOS without ffmpeg) -> serve raw cleanly
+                return filePath;
             }
+
+            const { duration, codec, width, height, srcFps } = probe;
 
             let targetFps = 30;
             if (srcFps >= 45) {
@@ -376,15 +425,16 @@ export async function ensureOptimizedVideo(filePath: string): Promise<{ filePath
                 `🎬 Optimizing video: ${path.basename(filePath)} (${codec || 'unknown'}, ${width}x${height}, ${srcFps.toFixed(1)}fps, dur ${duration.toFixed(1)}s -> ${clipDuration.toFixed(1)}s @ ${targetFps}fps, muted)`
             );
 
-            const scaleFilter = `scale=${config.screenWidth}:${config.screenHeight}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p`;
-            const ffmpegArgs = [
+            const baseScaleFilter = `scale=${config.screenWidth}:${config.screenHeight}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p`;
+            const buildFfmpegArgs = (vf: string, extraInputArgs: string[] = []) => [
                 '-n', '15',
                 'ffmpeg',
                 '-y',
                 '-ss', String(startTime),
                 '-t', String(clipDuration),
+                ...extraInputArgs,
                 '-i', filePath,
-                '-vf', scaleFilter,
+                '-vf', vf,
                 '-r', String(targetFps),
                 '-c:v', 'libx264',
                 '-preset', 'veryfast',
@@ -396,7 +446,23 @@ export async function ensureOptimizedVideo(filePath: string): Promise<{ filePath
                 tempPath
             ];
 
-            await execFileAsync('nice', ffmpegArgs, { timeout: 120000 });
+            try {
+                await execFileAsync('nice', buildFfmpegArgs(baseScaleFilter), { timeout: 120000 });
+            } catch (firstErr: any) {
+                const errText = `${firstErr?.message || ''} ${firstErr?.stderr || ''}`;
+                if (/Invalid color space|Error reinitializing filters/i.test(errText)) {
+                    // Rewrite malformed "reserved" VUI color-space flags at the bitstream level before FFmpeg 7's filter graph rejects the stream
+                    await fsPromises.unlink(tempPath).catch(() => {});
+                    const metadataBsf =
+                        codec === 'hevc'
+                            ? 'hevc_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1'
+                            : 'h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1';
+                    console.warn(`⚠️ Retrying transcode with ${metadataBsf.split('=')[0]} color fix for ${path.basename(filePath)}...`);
+                    await execFileAsync('nice', buildFfmpegArgs(baseScaleFilter, ['-bsf:v', metadataBsf]), { timeout: 120000 });
+                } else {
+                    throw firstErr;
+                }
+            }
 
             const tempStat = await safeStat(tempPath, 2000);
             if (!tempStat || tempStat.size <= 1000) {
@@ -404,6 +470,7 @@ export async function ensureOptimizedVideo(filePath: string): Promise<{ filePath
             }
 
             await fsPromises.rename(tempPath, cachedPath);
+            failedTranscodeCooldown.delete(cacheKey);
             console.log(`✅ Video optimized: ${cacheKey}.mp4 (${(tempStat.size / (1024 * 1024)).toFixed(2)} MB, ${targetFps}fps)`);
 
             cleanupLruDir(
@@ -417,6 +484,7 @@ export async function ensureOptimizedVideo(filePath: string): Promise<{ filePath
             return cachedPath;
         } catch (err: any) {
             await fsPromises.unlink(tempPath).catch(() => {});
+            failedTranscodeCooldown.set(cacheKey, Date.now());
             console.error(`❌ Video optimization failed for ${path.basename(filePath)}:`, err?.message || err);
             return filePath;
         } finally {

@@ -56,6 +56,14 @@ export function resetNasBreaker(): void {
     inFlightCheck = null;
 }
 
+export function tripNasBreaker(reason?: string): void {
+    if (!nasOffline) {
+        console.error(`⚠️ NAS Circuit Breaker Tripped${reason ? ` (${reason})` : ''}! Cooldown active for 60s.`);
+    }
+    nasOffline = true;
+    nasRetryTimestamp = Date.now() + COOLDOWN_MS;
+}
+
 export async function checkNasConnection(): Promise<boolean> {
     if (!config.nasRootPath) return false;
 
@@ -69,18 +77,17 @@ export async function checkNasConnection(): Promise<boolean> {
 
     inFlightCheck = (async () => {
         try {
-            await withTimeout(fsPromises.access(config.nasRootPath), 3000, 'nas-access');
+            const entries = await withTimeout(fsPromises.readdir(config.nasRootPath), 3000, 'nas-readdir');
+            if (entries.length === 0) {
+                throw new Error('NAS root directory is empty (possible unmounted share)');
+            }
             if (nasOffline) {
                 console.log('✅ NAS connection restored.');
             }
             nasOffline = false;
             return true;
-        } catch {
-            if (!nasOffline) {
-                console.error('⚠️ NAS Circuit Breaker Tripped! Cooldown active for 60s.');
-            }
-            nasOffline = true;
-            nasRetryTimestamp = Date.now() + COOLDOWN_MS;
+        } catch (err: any) {
+            tripNasBreaker(err?.message);
             return false;
         } finally {
             inFlightCheck = null;
@@ -99,12 +106,27 @@ export async function safeAccess(targetPath: string, timeoutMs = 3000): Promise<
     }
 }
 
-export async function safeStat(targetPath: string, timeoutMs = 3000): Promise<fs.Stats | null> {
+export type SafeStatResult =
+    | { status: 'ok'; stat: fs.Stats }
+    | { status: 'missing' }
+    | { status: 'error'; code?: string; message: string };
+
+export async function safeStatDetailed(targetPath: string, timeoutMs = 3000): Promise<SafeStatResult> {
     try {
-        return await withTimeout(fsPromises.stat(targetPath), timeoutMs, 'fs-stat');
-    } catch {
-        return null;
+        const stat = await withTimeout(fsPromises.stat(targetPath), timeoutMs, 'fs-stat');
+        return { status: 'ok', stat };
+    } catch (err: any) {
+        const code = typeof err?.code === 'string' ? err.code : undefined;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+            return { status: 'missing' };
+        }
+        return { status: 'error', code, message: err?.message || String(err) };
     }
+}
+
+export async function safeStat(targetPath: string, timeoutMs = 3000): Promise<fs.Stats | null> {
+    const result = await safeStatDetailed(targetPath, timeoutMs);
+    return result.status === 'ok' ? result.stat : null;
 }
 
 export async function safeReadFile(targetPath: string, timeoutMs = 15000): Promise<Buffer> {

@@ -33,6 +33,7 @@ export class MemoryPlayer {
             video: document.querySelector(`#layer-${idx} .layer-video`)
         }));
 
+        this.textOverlayEl = document.getElementById('text-overlay');
         this.poemEl = document.getElementById('poem-text');
         this.authorEl = document.getElementById('author-text');
         this.dateEl = document.getElementById('date-display');
@@ -122,6 +123,13 @@ export class MemoryPlayer {
 
     resetLayerMedia(layer) {
         try { layer.video.pause(); } catch {}
+        layer.video.loop = false;
+        layer.video.classList.remove('montage-hero-video');
+        layer.video.style.left = '';
+        layer.video.style.top = '';
+        layer.video.style.width = '';
+        layer.video.style.height = '';
+        layer.video.style.borderRadius = '';
         layer.video.removeAttribute('src');
         layer.video.load();
         layer.video.style.display = 'none';
@@ -184,8 +192,13 @@ export class MemoryPlayer {
             });
 
             vid.addEventListener('error', () => {
-                if (idx !== this.activeLayerIdx || !this.currentMemory?.isVideo || this.isPaused) return;
+                if (idx !== this.activeLayerIdx || this.isPaused) return;
                 if (!vid.currentSrc && !vid.getAttribute('src')) return;
+                if (this.currentMemory?.isMontage) {
+                    vid.style.display = 'none';
+                    return;
+                }
+                if (!this.currentMemory?.isVideo) return;
                 console.warn('Active video error; advancing.');
                 this.scheduleAdvance(1000);
             });
@@ -232,6 +245,15 @@ export class MemoryPlayer {
     scheduleCurrentMediaTimer() {
         if (this.isPaused || !this.currentMemory) return;
 
+        if (this.currentMemory.isMontage) {
+            const dwellMs =
+                typeof this.currentMemory.displayDurationMs === 'number' && this.currentMemory.displayDurationMs >= 8000
+                    ? this.currentMemory.displayDurationMs
+                    : Math.max(this.slideshowIntervalMs, 28000);
+            this.scheduleAdvance(dwellMs);
+            return;
+        }
+
         if (!this.currentMemory.isVideo || this.currentMemory.isLivePhoto) {
             this.scheduleAdvance(this.slideshowIntervalMs);
             return;
@@ -267,9 +289,9 @@ export class MemoryPlayer {
             clearTimeout(this.displayTimer);
             this.displayTimer = null;
         }
-        if (this.currentMemory?.isVideo) {
+        if (this.currentMemory?.isVideo || (this.currentMemory?.isMontage && this.currentMemory?.hasHeroVideoReady)) {
             try { this.getActiveLayer().video.pause(); } catch {}
-            if (!this.currentMemory.isLivePhoto) {
+            if (this.currentMemory.isVideo && !this.currentMemory.isLivePhoto) {
                 this.videoStatusIcon.textContent = '⏸';
             }
         }
@@ -279,8 +301,13 @@ export class MemoryPlayer {
         if (!this.isPaused) return;
         this.isPaused = false;
         this.lastActivityTimestamp = Date.now();
-        if (this.currentMemory?.isVideo && !this.currentMemory.isLivePhoto) {
-            this.videoStatusIcon.textContent = '▶';
+        if (
+            (this.currentMemory?.isVideo && !this.currentMemory.isLivePhoto) ||
+            (this.currentMemory?.isMontage && this.currentMemory?.hasHeroVideoReady)
+        ) {
+            if (this.currentMemory.isVideo) {
+                this.videoStatusIcon.textContent = '▶';
+            }
             this.getActiveLayer().video.play().catch(() => {});
         }
         this.scheduleCurrentMediaTimer();
@@ -390,6 +417,75 @@ export class MemoryPlayer {
         }
 
         img.style.display = 'block';
+
+        // Montage with optional looping hero video overlaid on the hero cutout
+        if (memoryData.isMontage) {
+            let hasHeroVideoReady = false;
+            const hero = memoryData.montageHeroVideo;
+            if (hero?.mediaUrl && hero?.rect) {
+                const vid = targetLayer.video;
+                vid.muted = true;
+                vid.loop = true;
+                vid.preload = 'auto';
+                vid.classList.add('montage-hero-video');
+                vid.style.left = `${hero.rect.leftPct}%`;
+                vid.style.top = `${hero.rect.topPct}%`;
+                vid.style.width = `${hero.rect.widthPct}%`;
+                vid.style.height = `${hero.rect.heightPct}%`;
+                vid.style.borderRadius = `${hero.borderRadiusPx ?? 8}px`;
+                vid.style.display = 'block';
+                vid.src = hero.mediaUrl;
+                vid.load();
+
+                const videoReady = await new Promise((resolve) => {
+                    if (signal.aborted) return resolve(false);
+                    if (vid.readyState >= 2) return resolve(true);
+
+                    let settled = false;
+                    const finish = (ok) => {
+                        if (settled) return;
+                        settled = true;
+                        clearTimeout(timer);
+                        vid.removeEventListener('canplay', onReady);
+                        vid.removeEventListener('loadeddata', onReady);
+                        vid.removeEventListener('error', onErr);
+                        signal.removeEventListener('abort', onAbort);
+                        resolve(ok);
+                    };
+                    const onReady = () => finish(true);
+                    const onErr = () => finish(false);
+                    const onAbort = () => finish(false);
+                    const timer = setTimeout(() => finish(false), 15000);
+
+                    vid.addEventListener('canplay', onReady);
+                    vid.addEventListener('loadeddata', onReady);
+                    vid.addEventListener('error', onErr);
+                    signal.addEventListener('abort', onAbort, { once: true });
+                });
+
+                if (signal.aborted) {
+                    this.resetLayerMedia(targetLayer);
+                    return null;
+                }
+
+                if (videoReady) {
+                    hasHeroVideoReady = true;
+                } else {
+                    vid.style.display = 'none';
+                    vid.removeAttribute('src');
+                    vid.load();
+                }
+            }
+
+            return {
+                ...memoryData,
+                isVideo: false,
+                isLivePhoto: false,
+                isMontage: true,
+                hasHeroVideoReady
+            };
+        }
+
         return { ...memoryData, isVideo: false, isLivePhoto: false };
     }
 
@@ -418,6 +514,30 @@ export class MemoryPlayer {
         if (!memory) return;
 
         const isAlert = Boolean(memory.isSystemAlert || memory.author === 'System Alert');
+        const isMontage = Boolean(memory.isMontage);
+
+        this.textOverlayEl.classList.toggle('montage-mode', isMontage);
+        this.authorEl.classList.toggle('montage-caption', isMontage);
+
+        if (isMontage) {
+            this.videoIndicatorEl.classList.remove('visible');
+            this.poemEl.textContent = '';
+            this.poemEl.style.display = 'none';
+            this.poemEl.classList.remove('alert-text');
+            this.authorEl.classList.remove('alert-text');
+            this.dateEl.textContent = '';
+
+            if (memory.montageTitle) {
+                this.authorEl.textContent = memory.montageTitle;
+                this.authorEl.style.display = 'inline-block';
+            } else {
+                this.authorEl.textContent = '';
+                this.authorEl.style.display = 'none';
+            }
+
+            this.onFavoriteStateChange(false, true);
+            return;
+        }
 
         if (memory.isVideo) {
             this.poemEl.textContent = '';
@@ -462,7 +582,7 @@ export class MemoryPlayer {
     }
 
     addToOfflineBuffer(memory) {
-        if (!memory?.imagePathEncoded) return;
+        if (!memory?.imagePathEncoded || memory.isMontage) return;
         const decoded = decodePath(memory);
         if (memory.isSystemAlert || decoded === ERROR_IMAGE_MARKER) return;
 
@@ -569,7 +689,7 @@ export class MemoryPlayer {
 
             const outgoingLayer = isFirstBoot ? null : this.getActiveLayer();
 
-            if (prepared.isVideo) {
+            if (prepared.isVideo || (prepared.isMontage && prepared.hasHeroVideoReady)) {
                 try {
                     await targetLayer.video.play();
                 } catch {}
@@ -587,11 +707,13 @@ export class MemoryPlayer {
             if (isFirstBoot) {
                 this.renderOverlay(prepared);
                 targetLayer.container.classList.add('active');
-                if (!prepared.isVideo) {
+                if (prepared.isMontage) {
+                    if (prepared.montageTitle) this.authorEl.style.opacity = '1';
+                } else if (!prepared.isVideo) {
                     this.poemEl.style.opacity = '1';
                     if (prepared.type === 'quote') this.authorEl.style.opacity = '1';
                 }
-                this.dateEl.style.opacity = '1';
+                if (!prepared.isMontage) this.dateEl.style.opacity = '1';
             } else {
                 // Fade overlay text out, swap text, fade back in
                 this.poemEl.style.opacity = '0';
@@ -605,11 +727,13 @@ export class MemoryPlayer {
                 this.textFadeTimer = setTimeout(() => {
                     if (myId !== this.transitionId) return;
                     this.renderOverlay(prepared);
-                    if (!prepared.isVideo) {
+                    if (prepared.isMontage) {
+                        if (prepared.montageTitle) this.authorEl.style.opacity = '1';
+                    } else if (!prepared.isVideo) {
                         this.poemEl.style.opacity = '1';
                         if (prepared.type === 'quote') this.authorEl.style.opacity = '1';
                     }
-                    this.dateEl.style.opacity = '1';
+                    if (!prepared.isMontage) this.dateEl.style.opacity = '1';
                 }, 320);
 
                 // Unload outgoing layer media cleanly AFTER crossfade completes

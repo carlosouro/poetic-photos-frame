@@ -133,7 +133,7 @@ export function initControls(player) {
 
     function syncMenuButtonsState() {
         const mem = player.getCurrentMemory();
-        const hasRealMedia = Boolean(mem && !mem.isSystemAlert);
+        const hasRealMedia = Boolean(mem && !mem.isSystemAlert && !mem.isMontage);
         const canRotate = hasRealMedia && !mem.isVideo;
 
         btnRotateLeft.disabled = !canRotate || actionBusy;
@@ -223,7 +223,7 @@ export function initControls(player) {
     quickFavBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
         const mem = player.getCurrentMemory();
-        if (!mem || mem.isSystemAlert || actionBusy || isAnyDialogOpen()) return;
+        if (!mem || mem.isSystemAlert || mem.isMontage || actionBusy || isAnyDialogOpen()) return;
 
         const currentPath = decodePath(mem);
         actionBusy = true;
